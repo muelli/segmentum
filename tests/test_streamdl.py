@@ -19,7 +19,9 @@ import http.server
 import json
 import os
 import re
+import select
 import shutil
+import socket
 import socketserver
 import subprocess
 import sys
@@ -51,13 +53,14 @@ ap.add_argument("--only-preview", action="store_true", help="only the thumbnails
 ap.add_argument("--only-separate", action="store_true", help="only video and audio kept separate (two files); implies --quick")
 ap.add_argument("--only-streams3", action="store_true", help="only WebM DASH, WebVTT as MKV, closed captions and PeerTube captions; implies --quick")
 ap.add_argument("--only-live-subs", action="store_true", help="only live recordings with subtitles (HLS WebVTT rendition); implies --quick")
+ap.add_argument("--only-radio", action="store_true", help="only endless HTTP audio (web radio, ICY metadata): record until Stop; implies --quick")
 ap.add_argument("--only-shots", action="store_true",
                 help="only the store screenshots into $STREAMDL_SHOTS (see store/AMO.md); neutral host names, clean titles; implies --quick")
 ap.add_argument("--only-mobile", action="store_true",
                 help="only Firefox for Android readiness: layout at 360 px with touch, guards for missing APIs; implies --quick")
 args = ap.parse_args()
 args.quick = args.quick or args.only_output or args.only_sites or args.only_rules or args.only_actions or args.only_preview or args.only_separate \
-    or args.only_mobile or args.only_shots or args.only_streams3 or args.only_live_subs or args.only_listing
+    or args.only_mobile or args.only_shots or args.only_streams3 or args.only_live_subs or args.only_listing or args.only_radio
 
 FAILURES: list[str] = []
 # Host names of the two origins. The store screenshots show them, so they use neutral names (mapped to 127.0.0.1 in the browser).
@@ -1126,6 +1129,12 @@ def _mse_page(name: str, extra: str = "") -> str:
             ' await (await fetch("%M%std/master.m3u8")).text(); v.play(); document.title += " [done]"; } catch (e) { document.title += " [error " + e + "]"; } })()</script>')
 
 
+DET_PAGES["radio1"] = ('<title>det radio1</title>' + "".join(f'<audio src="%M%radio/{n}" preload="none"></audio>' for n in (
+    "icy-mp3", "head405-mp3", "retry-mp3", "stall-mp3", "limit-mp3", "fast-mp3", "finite.mp3", "chunked.mp3"))
+    + '<script>document.title += " [done]"</script>')
+# A script reads the headers of two streams and closes them (as a player does when it only probes).
+DET_PAGES["radio2"] = ('<title>det radio2</title><script>const go = async u => { const c = new AbortController(); await fetch(u, {signal: c.signal}); c.abort(); };'
+                       'Promise.all([go("%M%radio/plain-aac"), go("%M%radio/ogg-vorbis")]).catch(() => {}).then(() => document.title += " [done]")</script>')
 DET_PAGES["msecolor"] = _mse_page("msecolor")
 DET_PAGES["mseblack"] = _mse_page("mseblack")
 # Placeholder pictures: poster and og:image are a transparent 1x1 PNG or an empty file. A JPEG of that is black.
@@ -1337,6 +1346,144 @@ def check_embedded_subs(path: str, label: str, lang: str, want: list[tuple[float
         check(off < 0.1, f"{label}: cue times on the video timeline", f"max offset {off:.3f} s: {got}")
 
 
+# ------------------------------------------------------------------------------------------------ endless audio (web radio)
+RADIO_KEY = ".done-radio1"
+# Looped source files: MP3 (no Xing and no ID3 tag, so that a loop is a valid stream), ADTS AAC, Ogg Opus, Ogg Vorbis. 4 s each.
+RADIO_FILES = {"mp3": "src.mp3", "aac": "src.aac", "opus": "src.opus.ogg", "ogg": "src.vorbis.ogg"}
+RADIO_SRC: dict[str, bytes] = {}
+# name -> (kind, Content-Type, icy-name or None, icy-metaint when the client asks for metadata, option)
+RADIO_ROUTES = {
+    "icy-mp3": ("mp3", "audio/mpeg", "Test Radio", 8192, ""),
+    "retry-mp3": ("mp3", "audio/mpeg", "Retry Radio", 0, ""),
+    "head405-mp3": ("mp3", "audio/mpeg", "Head Radio", 0, ""),
+    "plain-aac": ("aac", "audio/aac", None, 0, ""),
+    "ogg-opus": ("opus", "audio/ogg", "Opus Radio", 0, ""),
+    "ogg-vorbis": ("ogg", "audio/ogg", None, 0, ""),
+    "stall-mp3": ("mp3", "audio/mpeg", "Stall Radio", 0, "stall"),
+    "limit-mp3": ("mp3", "audio/mpeg", "Limit Radio", 0, ""),
+    "fast-mp3": ("mp3", "audio/mpeg", "Fast Radio", 8192, "fast"),
+}
+# `active`: open streams. `fail`: the next GETs of retry-mp3 answer 503. `requests`: (name, method, Icy-MetaData header, Referer).
+radio = {"active": 0, "fail": 0, "sent": 0, "blocks": 0, "requests": [], "lock": threading.Lock()}
+
+
+def make_radio_fixtures(d: str) -> None:
+    r = os.path.join(d, "radio")
+    if not os.path.exists(os.path.join(d, RADIO_KEY)):
+        shutil.rmtree(r, ignore_errors=True)
+        os.makedirs(r)
+        sine = ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100", "-t", "4"]
+        ffrun(*sine, "-c:a", "libmp3lame", "-b:a", "64k", "-write_xing", "0", "-id3v2_version", "0", os.path.join(r, RADIO_FILES["mp3"]))
+        mp3 = os.path.join(r, RADIO_FILES["mp3"])
+        raw, at = open(mp3, "rb").read(), 0
+        while at + 4 <= len(raw) and raw[at] == 0xFF and (raw[at + 1] & 0xE0) == 0xE0:   # MPEG-1 Layer III, 64 kbit/s, 44.1 kHz: 208 or 209 bytes
+            n = 144 * 64000 // 44100 + ((raw[at + 2] >> 1) & 1)
+            if at + n > len(raw):
+                break
+            at += n
+        open(mp3, "wb").write(raw[:at])
+        ffrun(*sine, "-c:a", "aac", "-b:a", "64k", "-f", "adts", os.path.join(r, RADIO_FILES["aac"]))
+        ffrun(*sine, "-c:a", "libopus", "-b:a", "48k", "-f", "ogg", os.path.join(r, RADIO_FILES["opus"]))
+        ffrun(*sine, "-c:a", "libvorbis", "-b:a", "64k", "-f", "ogg", os.path.join(r, RADIO_FILES["ogg"]))
+        open(os.path.join(d, RADIO_KEY), "w").write("ok")
+    for kind, name in RADIO_FILES.items():
+        RADIO_SRC[kind] = open(os.path.join(r, name), "rb").read()
+
+
+def radio_expected(kind: str, size: int) -> bytes:
+    """What the file of a recording holds: the looped source from its start (each connection starts at offset 0)."""
+    src = RADIO_SRC[kind]
+    return (src * (size // len(src) + 1))[:size]
+
+
+def radio_meta_block(k: int) -> bytes:
+    """ICY metadata block number k: a title in block 0 and 3, else an empty block (one 0 byte)."""
+    title = {0: "Test Artist - Song One", 3: "Test Artist - Song Two"}.get(k)
+    if title is None:
+        return b"\0"
+    text = f"StreamTitle='{title}';StreamUrl='';".encode()
+    text += b"\0" * (-len(text) % 16)
+    return bytes([len(text) // 16]) + text
+
+
+def radio_serve(h, method: str, path: str) -> bool:
+    """/radio/<name>: endless streams as Icecast sends them (no Content-Length), and two finite files that look similar."""
+    name = path[len("/radio/"):]
+    radio["requests"].append((name, method, h.headers.get("Icy-MetaData", ""), h.headers.get("Referer", "")))
+    if name in ("finite.mp3", "chunked.mp3"):
+        body = RADIO_SRC["mp3"] * 3   # above the minimum size of a file item
+        h.send_response(200)
+        h.send_header("Content-Type", "audio/mpeg")
+        h.send_header("ETag", '"radio-finite"')
+        if name == "finite.mp3":
+            h.send_header("Content-Length", str(len(body)))
+            h.send_header("Accept-Ranges", "bytes")
+        h.end_headers()
+        if method == "GET":
+            h.wfile.write(body)
+        return True
+    cfg = RADIO_ROUTES.get(name)
+    if not cfg:
+        return False
+    kind, ctype, station, metaint, opt = cfg
+    if method == "HEAD" and name.startswith("head405"):
+        h.send_response(405)
+        h.send_header("Content-Length", "0")
+        h.end_headers()
+        return True
+    if method == "GET" and name == "retry-mp3" and radio["fail"] > 0:
+        radio["fail"] -= 1
+        h.send_response(503)
+        h.send_header("Content-Length", "0")
+        h.end_headers()
+        return True
+    icy = h.headers.get("Icy-MetaData") == "1" and metaint > 0
+    h.send_response(200)
+    h.send_header("Content-Type", ctype)
+    h.send_header("Cache-Control", "no-cache")
+    h.send_header("Access-Control-Allow-Origin", "*")
+    h.send_header("Access-Control-Expose-Headers", "*")
+    if station:
+        h.send_header("icy-name", station)
+        h.send_header("icy-br", "64")
+        h.send_header("icy-genre", "Test")
+    if icy:
+        h.send_header("icy-metaint", str(metaint))
+    h.end_headers()
+    if method == "HEAD":
+        return True
+    src = RADIO_SRC[kind]
+    rate = 20_000_000 if opt == "fast" else len(src) / 4.0   # real time: 4 s of audio in the file
+    pos = sent_audio = k = 0
+    with radio["lock"]:
+        radio["active"] += 1
+    try:
+        while True:
+            n = metaint if icy else 1000
+            if opt == "stall" and sent_audio >= 8000:
+                # No more data, but the connection stays open until the client closes it.
+                while True:
+                    if select.select([h.connection], [], [], 0.5)[0] and not h.connection.recv(1, socket.MSG_PEEK):
+                        return True
+            piece = (src * 2)[pos:pos + n]
+            pos = (pos + n) % len(src)
+            sent_audio += n
+            out = piece + (radio_meta_block(k) if icy else b"")
+            if icy:
+                k += 1
+                radio["blocks"] += 1
+            for i in range(0, len(out), 1000):
+                h.wfile.write(out[i:i + 1000])
+                radio["sent"] += len(out[i:i + 1000])
+                time.sleep(min(1000, len(out) - i) / rate)
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
+    finally:
+        with radio["lock"]:
+            radio["active"] -= 1
+    return True
+
+
 # ------------------------------------------------------------------------------------------------------------ main
 make_fixtures(args.fixtures)
 make_dash_fixtures(args.fixtures)
@@ -1346,6 +1493,7 @@ make_dash2_fixtures(args.fixtures)
 make_dashlivesubs_fixtures(args.fixtures)
 make_dash3_fixtures(args.fixtures)
 make_det_fixtures(args.fixtures)
+make_radio_fixtures(args.fixtures)
 make_thumb_fixtures(args.fixtures)
 for _poster in ("poster.jpg", "poster2.jpg"):
     if not os.path.exists(os.path.join(args.fixtures, "det", _poster)):
@@ -1372,7 +1520,7 @@ open(os.path.join(args.fixtures, "std", "iframes.m3u8"), "w").write("\n".join([
 print("fixtures:", args.fixtures, f"({sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(args.fixtures) for f in fs) // 1024} kB)")
 BIG_URL = "big/index.m3u8"
 big_dir = os.path.join(args.fixtures, "big")
-if not args.only_sites and not args.only_rules and not args.only_actions and not args.only_streams3 and not args.only_live_subs and not args.only_listing:
+if not args.only_sites and not args.only_rules and not args.only_actions and not args.only_streams3 and not args.only_live_subs and not args.only_listing and not args.only_radio:
     print("generating the big fixture (about 300 MB, deleted at exit) ...", flush=True)
     make_big_fixture(big_dir)
     # A plain file of 60 s (about 45 MB) for the Range continuation after a restart.
@@ -1489,6 +1637,8 @@ def media_extra(h, method):
     if path.startswith("/slow/"):
         serve_slow(h, method, path[len("/slow/"):])
         return True
+    if path.startswith("/radio/"):
+        return radio_serve(h, method, path)
     for prefix in ("/flaky/", "/once/"):
         if path.startswith(prefix):
             rel = path[len(prefix):]
@@ -1531,6 +1681,8 @@ def media_extra(h, method):
 
 def page_extra(h, method):
     u = urlparse(h.path)
+    if u.path.startswith("/radio/"):
+        return radio_serve(h, method, u.path)
     if u.path in ("/det/poster.jpg", "/det/blank.png", "/det/empty.jpg"):
         # Cacheable, as images on real sites are. The thumbnail reads it from the HTTP cache only.
         page_log["poster"] += u.path == "/det/poster.jpg"
@@ -1715,7 +1867,7 @@ with sync_playwright() as p:
         return sw.evaluate("() => globalThis.__streamdl.list()")
 
     if args.quick and not args.only_sites and not args.only_rules and not args.only_actions and not args.only_streams3 and not args.only_live_subs and not args.only_listing \
-            and not args.only_shots:
+            and not args.only_shots and not args.only_radio:
         # Later sections need std and the DRM-marked MPD.
         for name, entry, n in [x for x in SCENARIOS if x[0] in ("std", "dashdrm")]:
             pg = ctx.new_page()
@@ -4482,6 +4634,215 @@ with sync_playwright() as p:
         new = wait_for(lambda: [d for d in api("downloads") if d["id"] not in before and d["state"] == "complete"], 10) or []
         return [d["filename"] for d in new]
 
+    def radio_sections():
+        """Endless HTTP audio (web radio): detection, record until Stop, ICY metadata, AAC, Ogg, HEAD refused, retry, stall, limit, cancel."""
+        print("\n=== endless audio (web radio, ICY metadata)")
+        api("clearLogs")
+        denied5 = media_log["denied"]
+        api("radioLimits", {"maxMs": 4 * 3600 * 1000, "stallMs": 30_000})
+
+        def page_items(key: str, expect: set):
+            pg = ctx.new_page()
+            pg.goto(f"http://127.0.0.1:{page_port}/det.html?k={key}")
+            try:
+                pg.wait_for_function("document.title.includes('[')", timeout=15_000)
+            except Exception:
+                pass
+            tab = sw.evaluate("(p) => globalThis.__streamdl.tabIdOf(p)", f"det.html?k={key}")
+            wait_for(lambda: all(tab_items(tab).get(n_, {}).get("state") == 1 for n_ in expect), 25)
+            time.sleep(1.0)
+            return pg, tab, tab_items(tab)
+
+        def stop_and_save(it, label: str, kind: str, ext: str, stop_after: float, state: str = "STOPPED", name_has: list[str] = []):
+            """Starts, stops after `stop_after` s (state STOPPED), or waits for the end by itself (COMPLETED). Checks the saved file."""
+            before = {d["id"] for d in api("downloads")}
+            api("start", it["id"])
+            check(wait_state(it["id"], "STARTED", 20_000), f"{label}: STARTED", str(api("get", it["id"]).get("error")))
+            time.sleep(stop_after)
+            if state == "STOPPED":
+                api("stop", it["id"])
+            ok = wait_state(it["id"], state, 30_000)
+            check(ok, f"{label}: {state}", str(api("get", it["id"]).get("error")))
+            new = wait_for(lambda: [d for d in api("downloads") if d["id"] not in before and d["state"] == "complete"], 10) or []
+            check(len(new) == 1, f"{label}: one file saved", str([os.path.basename(d["filename"]) for d in new]))
+            if len(new) != 1:
+                return None
+            f = new[0]["filename"]
+            base = api("get", it["id"])["fileNames"][0]   # the name that the browser got (the saved file has a generated name)
+            check(base.endswith("." + ext), f"{label}: the file ends .{ext}", base)
+            for part in name_has:
+                check(part in base, f"{label}: the name has {part}", base)
+            data = open(f, "rb").read()
+            check(len(data) > 2000 and data == radio_expected(kind, len(data)),
+                  f"{label}: the file is the stream as sent (no metadata bytes, nothing lost, no re-encoding)", f"{len(data)} bytes")
+            check(not re.search(rb"StreamTitle|StreamUrl", data), f"{label}: no ICY metadata text in the file")
+            check(wait_for(lambda: radio["active"] == 0, 8), f"{label}: the connection to the server is closed", str(radio["active"]))
+            check(scratch_empty() == [], f"{label}: scratch removed")
+            return f
+
+        def audio_ok(f: str, label: str, codec: str, dur: tuple[float, float] | None):
+            pr = probe(f)
+            names = [s_["codec_name"] for s_ in pr.get("streams", [])]
+            check(names == [codec], f"{label}: ffprobe sees {codec}", str(names))
+            # A recording stops anywhere in a frame, so ffmpeg can complain about the last one.
+            ign = OPUS_NOISE + r"|invalid new backstep|Input buffer exhausted|Error submitting packet to decoder"
+            check(decode_errors(f, ign) == "", f"{label}: decodes without errors", decode_errors(f, ign)[:300])
+            if dur:
+                d_ = float(pr.get("format", {}).get("duration", 0))
+                check(dur[0] <= d_ <= dur[1], f"{label}: duration {d_:.1f} s is about the recorded time", str(dur))
+
+        # --- detection: <audio> elements (DOM) of one page
+        pg1, tab1, items = page_items("radio1", {"radio/icy-mp3", "radio/head405-mp3", "radio/retry-mp3", "radio/stall-mp3", "radio/limit-mp3",
+                                                   "radio/fast-mp3", "radio/finite.mp3", "radio/chunked.mp3"})
+        for n_ in ("icy-mp3", "head405-mp3", "retry-mp3", "stall-mp3", "limit-mp3", "fast-mp3"):
+            i_ = items.get("radio/" + n_)
+            check(bool(i_) and i_["type"] == "AUDIO_LIVE" and i_["live"], f"radio {n_}: listed as live audio (no size, no range)", str(i_ and (i_["type"], i_["state"])))
+        check(items.get("radio/icy-mp3", {}).get("qualities", {}).get("video") == ["Live audio [LIVE]"], "radio icy-mp3: one quality named live audio",
+              str(items.get("radio/icy-mp3", {}).get("qualities")))
+        for n_ in ("finite.mp3", "chunked.mp3"):
+            i_ = items.get("radio/" + n_)
+            check(bool(i_) and i_["type"] == "AUDIO_FILE" and not i_["live"], f"radio {n_}: a finite audio file stays a file (length or validators)", str(i_ and (i_["type"], i_["live"])))
+        it = items.get("radio/icy-mp3")
+        if it:
+            check("Test_Radio" in it["fileName"] and it["fileName"].endswith(".mp3"), "radio icy-mp3: the file name has the station name (icy-name) and .mp3", it["fileName"])
+
+        # --- record icy-mp3 until Stop, with the popup open
+        if it:
+            pp = popup(tab1)
+            e = entry(pp, it["id"])
+            check(e.locator(".badge").text_content() == "LIVE" and e.locator(".type.fa-radio").count() == 1 and e.locator(".tag-live").is_visible(),
+                  "radio popup: LIVE badge, radio icon and LIVE tag", e.locator(".badge").text_content())
+            check(e.locator('[data-action="start"]').is_visible() and e.locator('[data-action="pause"]').is_hidden(), "radio popup: Download button, no Pause")
+            n0 = radio["blocks"]
+            before = {d["id"] for d in api("downloads")}
+            e.locator('[data-action="start"]').click()
+            check(wait_state(it["id"], "STARTED", 20_000), "radio icy-mp3: STARTED")
+            time.sleep(3.0)
+            check(e.locator('[data-action="stop"]').is_visible() and e.locator('[data-action="pause"]').is_hidden(), "radio popup: Stop is offered while recording, Pause is not")
+            txt = e.locator(".progress-text").text_content() or ""
+            check(re.search(r"\d+:\d\d recorded", txt) is not None and re.search(r"\d+(\.\d+)? [kK]?B", txt) is not None,
+                  "radio popup: the progress line shows the recorded time and the bytes", txt)
+            check(e.locator("progress").evaluate("p => !p.hasAttribute('value')"), "radio popup: the progress bar is indeterminate")
+            e.locator('[data-action="stop"]').click()
+            check(wait_state(it["id"], "STOPPED", 30_000), "radio icy-mp3: STOPPED after the Stop click", str(api("get", it["id"]).get("error")))
+            new = wait_for(lambda: [d for d in api("downloads") if d["id"] not in before and d["state"] == "complete"], 10) or []
+            check(len(new) == 1, "radio icy-mp3: one file saved", str(new))
+            check(radio["blocks"] > n0 + 2, "radio icy-mp3: the server sent metadata blocks (the loader asked with Icy-MetaData: 1)", str(radio["blocks"] - n0))
+            if new:
+                f = new[0]["filename"]
+                base = api("get", it["id"])["fileNames"][0]
+                check("Test_Radio" in base and "Test_Artist_-_Song_One" in base and base.endswith(".mp3"),
+                      "radio icy-mp3: the name has the station and the first stream title", base)
+                data = open(f, "rb").read()
+                check(len(data) > 10_000 and data == radio_expected("mp3", len(data)), "radio icy-mp3: the metadata blocks are removed, the audio is the stream as sent", f"{len(data)} bytes")
+                check(not re.search(rb"StreamTitle|StreamUrl", data), "radio icy-mp3: no ICY text in the file")
+                audio_ok(f, "radio icy-mp3", "mp3", (2.0, 5.5))
+            check(wait_for(lambda: radio["active"] == 0, 8), "radio icy-mp3: the connection to the server is closed after Stop", str(radio["active"]))
+            check(scratch_empty() == [], "radio icy-mp3: scratch removed")
+            shown = api("get", it["id"])
+            check(shown["state"] == 7 and shown["progress"]["phase"] == "" and shown["downloadId"] is not None, "radio icy-mp3: STOPPED, saved, no phase left", str(shown["progress"]["phase"]))
+            check(e.locator('[data-action="start"]').is_visible(), "radio popup: Download again is offered after the Stop")
+            pp.close()
+
+        # --- the server refuses HEAD: the GET gives the headers (the item was listed above); a short recording
+        h5 = items.get("radio/head405-mp3")
+        if h5:
+            f = stop_and_save(h5, "radio head405-mp3", "mp3", "mp3", 2.5, name_has=["Head_Radio"])
+            if f:
+                audio_ok(f, "radio head405-mp3", "mp3", (1.0, 4.0))
+
+        # --- retry on connect failure: two 503, then it works
+        r5 = items.get("radio/retry-mp3")
+        if r5:
+            radio["fail"] = 2
+            f = stop_and_save(r5, "radio retry-mp3 (two refusals, then audio)", "mp3", "mp3", 2.0, name_has=["Retry_Radio"])
+            check(radio["fail"] == 0, "radio retry-mp3: the loader tried again after the refusals", str(radio["fail"]))
+            # Many refusals: it fails with a clear error, no file, no scratch
+            radio["fail"] = 99
+            before = {d["id"] for d in api("downloads")}
+            api("start", r5["id"])
+            check(wait_state(r5["id"], "FAILED", 30_000), "radio retry-mp3: FAILED after the retries")
+            got = api("get", r5["id"])
+            check("Could not connect" in got["error"] and "503" in got["error"], "radio retry-mp3: the error names the connection and the status", got["error"])
+            check(len([d for d in api("downloads") if d["id"] not in before]) == 0, "radio retry-mp3: nothing saved")
+            check(scratch_empty() == [], "radio retry-mp3: scratch removed after the failure")
+            # Retry works when the server is back, and Cancel during the recording saves nothing
+            radio["fail"] = 0
+            api("start", r5["id"])
+            check(wait_state(r5["id"], "STARTED", 20_000), "radio retry-mp3: Retry records again")
+            time.sleep(1.5)
+            api("cancel", r5["id"])
+            check(wait_state(r5["id"], "IDLE", 20_000), "radio retry-mp3: Cancel goes back to IDLE")
+            check(len([d for d in api("downloads") if d["id"] not in before]) == 0, "radio retry-mp3: Cancel saves nothing")
+            check(wait_for(lambda: radio["active"] == 0, 8), "radio retry-mp3: Cancel closes the connection", str(radio["active"]))
+            check(scratch_empty() == [], "radio retry-mp3: scratch removed after Cancel")
+
+        # --- stall: the server stops sending, the recording ends by itself and the audio so far is saved
+        s5 = items.get("radio/stall-mp3")
+        if s5:
+            api("radioLimits", {"stallMs": 3000})
+            stop_and_save(s5, "radio stall-mp3 (no audio for 3 s)", "mp3", "mp3", 6.0, state="COMPLETED", name_has=["Stall_Radio"])
+            api("radioLimits", {"stallMs": 30_000})
+
+        # --- time limit
+        l5 = items.get("radio/limit-mp3")
+        if l5:
+            api("radioLimits", {"maxMs": 3000})
+            stop_and_save(l5, "radio limit-mp3 (time limit 3 s)", "mp3", "mp3", 5.0, state="COMPLETED", name_has=["Limit_Radio"])
+            api("radioLimits", {"maxMs": 4 * 3600 * 1000})
+
+        # --- a fast stream with metadata: about 30 MB, memory must stay small
+        f5 = items.get("radio/fast-mp3")
+        if f5:
+            mem = MemSampler(os.getpid())
+            with mem:
+                f = stop_and_save(f5, "radio fast-mp3 (20 MB/s, metadata every 8192 bytes)", "mp3", "mp3", 4.0, name_has=["Fast_Radio"])
+            if f:
+                mb = os.path.getsize(f) / 2**20
+                g = mem.growth()
+                print(f"  radio fast: {mb:.1f} MB recorded, peak memory growth {g:.1f} MB")
+                check(mb > 15 and g < 0.5 * mb + 40, "radio fast-mp3: memory stays bounded (the audio goes to a scratch file in chunks)", f"{g:.1f} MB for {mb:.1f} MB")
+                drop_file(f)
+        pg1.close()
+
+        # --- a script probes two streams (xhr): no metadata (AAC, no icy headers at all) and Ogg
+        pg2, tab2, items2 = page_items("radio2", {"radio/plain-aac", "radio/ogg-vorbis"})
+        for n_ in ("plain-aac", "ogg-vorbis"):
+            i_ = items2.get("radio/" + n_)
+            check(bool(i_) and i_["type"] == "AUDIO_LIVE" and i_["via"] == "xhr", f"radio {n_}: found from the response headers (xhr)", str(i_ and (i_["type"], i_["via"])))
+        check(wait_for(lambda: radio["active"] == 0, 8), "radio: the probing page left no stream open", str(radio["active"]))
+        a5 = items2.get("radio/plain-aac")
+        if a5:
+            check(a5["fileName"].endswith(".aac"), "radio plain-aac: the name ends .aac", a5["fileName"])
+            f = stop_and_save(a5, "radio plain-aac", "aac", "aac", 3.0)
+            if f:
+                audio_ok(f, "radio plain-aac", "aac", (1.5, 4.5))
+        o5 = items2.get("radio/ogg-vorbis")
+        if o5:
+            f = stop_and_save(o5, "radio ogg-vorbis", "ogg", "ogg", 3.0)
+            if f:
+                check(probe(f).get("streams", [{}])[0].get("codec_name") == "vorbis", "radio ogg-vorbis: ffprobe sees vorbis")
+        pg2.close()
+
+        # --- pasted URL: HEAD shows endless Ogg Opus with icy-name; the file becomes .opus (the first Ogg page shows OpusHead)
+        page_url = f"http://127.0.0.1:{page_port}/"
+        r = api("addUrls", [page_url + "radio/ogg-opus", page_url + "radio/finite.mp3"], "")
+        check(len(r["added"]) == 2, "radio paste: both URLs added", str(r))
+        po = wait_for(lambda: next((i for i in listing() if i["url"] == page_url + "radio/ogg-opus" and i["state"] == 1), None), 15)
+        pf = wait_for(lambda: next((i for i in listing() if i["url"] == page_url + "radio/finite.mp3" and i["state"] == 1), None), 15)
+        check(bool(po) and po["type"] == "AUDIO_LIVE", "radio paste: the endless Ogg is live audio", str(po and po["type"]))
+        check(bool(pf) and pf["type"] == "AUDIO_FILE", "radio paste: the finite mp3 is a file", str(pf and pf["type"]))
+        if po:
+            f = stop_and_save(po, "radio ogg-opus (pasted)", "opus", "opus", 3.0, name_has=["Opus_Radio"])
+            if f:
+                check(probe(f).get("streams", [{}])[0].get("codec_name") == "opus", "radio ogg-opus: ffprobe sees opus")
+
+        logs5 = api("logs", 5000)
+        errors = [l for l in logs5 if " - ERROR - " in l and "Could not connect: HTTP 503" not in l]   # the 503 test fails on purpose
+        check(not errors, "radio: no ERROR lines in the trace log", "\n    " + "\n    ".join(e_[:300] for e_ in errors[:8]))
+        check(media_log["denied"] == denied5, "radio: no request refused by the media origin", str(media_log["denied_urls"][-3:]))
+        check(wait_for(lambda: radio["active"] == 0, 8), "radio: no stream is left open at the end", str(radio["active"]))
+
     def live_subs_sections():
         """Live HLS with a WebVTT rendition (window of 3): MP4 and MKV until ENDLIST, and a user stop. Cues checked with ffprobe/ffmpeg."""
         print("\n=== live recordings with subtitles (HLS WebVTT rendition, sliding window)")
@@ -4738,6 +5099,14 @@ with sync_playwright() as p:
     if args.only_streams3:
         ds = open_item("dashsubs", "dashsubs/manifest.mpd")
         streams3_sections()
+        ctx.close()
+        shutil.rmtree(profile, ignore_errors=True)
+        shutil.rmtree(dl_dir, ignore_errors=True)
+        print("\n" + ("ALL PASSED" if not FAILURES else f"{len(FAILURES)} FAILED:\n  - " + "\n  - ".join(FAILURES)))
+        sys.exit(1 if FAILURES else 0)
+
+    if args.only_radio:
+        radio_sections()
         ctx.close()
         shutil.rmtree(profile, ignore_errors=True)
         shutil.rmtree(dl_dir, ignore_errors=True)
@@ -5260,6 +5629,7 @@ with sync_playwright() as p:
 
     streams3_sections()
     live_subs_sections()
+    radio_sections()
     output_sections()
     separate_sections()
     new_sections()
