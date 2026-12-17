@@ -26,6 +26,10 @@ that passes unattended; a step is not done before that.
   dynamic MPD. The subtitle playlist is read with the video playlist and each segment is kept at once, as the window
   drops it; cue times move by the start of the recording; MP4 (tx3g) and MKV. Tests: `tests/test_streamdl.py
   --only-live-subs` (livesubs: ENDLIST in MP4 and MKV, user stop; dashlive subs: WebVTT and wvtt). (2026-12-13)
+- [x] Live audio (web radio): endless HTTP audio (`audio/mpeg`, `audio/aac`, `audio/ogg`; `icy-*` headers, or no length, no
+  range and no validator) as item kind `AUDIO_LIVE`, recorded until Stop, 4 h or 30 s without audio; ICY metadata removed;
+  saved as sent (.mp3, .aac, .ogg, .opus); retry on connect failure. Tests: `tests/test_streamdl.py --only-radio`,
+  `tests/test_firefox.py --fmt radio`. (2026-12-17)
 - [ ] Live subtitles: one more subtitle read after Stop, and the subtitle playlist that ends later than the video.
 - [x] WebM DASH: SegmentTemplate (EBML init segment before each piece) and SegmentBase with the Matroska Cues as index
   (ranges per cluster); VP9/AV1/Opus into MP4 or MKV, VP8/Vorbis default to MKV with a note in the popup; no
