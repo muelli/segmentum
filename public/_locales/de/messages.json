@@ -83,6 +83,12 @@
  "kindAudio": {
   "message": "Audiodatei"
  },
+ "kindLiveAudio": {
+  "message": "Live-Audio"
+ },
+ "badgeLiveAudio": {
+  "message": "Live-Audiostream (Radio): er hat kein Ende. Segmentum nimmt ihn auf, bis Sie Stopp drücken."
+ },
  "badgeHls": {
   "message": "HLS-Stream (.m3u8): eine Liste vieler kleiner Teile. Segmentum fügt sie zu einer Datei zusammen."
  },

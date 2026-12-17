@@ -83,6 +83,12 @@
  "kindAudio": {
   "message": "Audio file"
  },
+ "kindLiveAudio": {
+  "message": "Live audio"
+ },
+ "badgeLiveAudio": {
+  "message": "Live audio stream (radio): it has no end. Segmentum records it until you press Stop."
+ },
  "badgeHls": {
   "message": "HLS stream (.m3u8): a playlist of many small parts. Segmentum joins them into one file."
  },

@@ -36,6 +36,7 @@
  */
 
 import { FileTypes } from "../FileTypes";
+import { isEndlessAudio } from "../endless";
 import { DownloadStates } from "../DownloadStates";
 import { t } from "../i18n";
 import { errorText, Log, LogType, safeFetch } from "../common";
@@ -780,13 +781,20 @@ async function typeOfPasted(url: string): Promise<FileTypes | null> {
   if (PASTE_EXT.test(new URL(url).pathname))
     return typeOfElementUrl(url, "a");
   try {
-    let res = await fetch(url, { method: "HEAD", credentials: "include" });
-    if (!res.ok)
-      res = await fetch(url, { headers: { Range: "bytes=0-0" }, credentials: "include" });
-    if (!res.ok)
-      return null;
-    const type = res.headers.get("Content-Type")?.toLowerCase() ?? "";
-    return detectFiletype(type, { id: "#PASTE", source: url, referer: undefined, tabId: -1, fileType: null });
+    // A radio server may keep the response open, so the GET stops after its headers.
+    const ctl = new AbortController();
+    try {
+      let res = await fetch(url, { method: "HEAD", credentials: "include", signal: ctl.signal });
+      if (!res.ok)
+        res = await fetch(url, { headers: { Range: "bytes=0-0" }, credentials: "include", signal: ctl.signal });
+      if (!res.ok)
+        return null;
+      const type = res.headers.get("Content-Type")?.toLowerCase() ?? "";
+      const found = detectFiletype(type, { id: "#PASTE", source: url, referer: undefined, tabId: -1, fileType: null });
+      return found === FileTypes.AUDIO_FILE && isEndlessAudio(n => res.headers.get(n), res.status) ? FileTypes.AUDIO_LIVE : found;
+    } finally {
+      ctl.abort();
+    }
   } catch (e) {
     Log(LogType.WARN, "#PASTE", "could not read " + url + ": " + errStr(e));
     return null;
@@ -1361,8 +1369,11 @@ export default defineBackground(() => {
       req.source = details.url;
 
       const contentType = details.responseHeaders?.find((h: any) => h.name.toLowerCase() === "content-type")?.value;
-      const fileType = detectFiletype(contentType?.toLowerCase(), req);
+      let fileType = detectFiletype(contentType?.toLowerCase(), req);
       const len = details.responseHeaders?.find((h: any) => h.name.toLowerCase() === "content-length");
+      // Endless audio (a radio stream) is not a file: it is recorded until the user stops it.
+      if (fileType === FileTypes.AUDIO_FILE && isEndlessAudio(n => details.responseHeaders?.find((h: any) => h.name.toLowerCase() === n)?.value, details.statusCode))
+        fileType = FileTypes.AUDIO_LIVE;
 
       if (fileType !== null) {
         Log(LogType.TRACE, details.requestId, "SET(" + contentType + "|" + len?.value + (details.fromCache ? "|cache" : "") + "): " + FileTypes[fileType]);
@@ -1442,6 +1453,8 @@ export default defineBackground(() => {
     /** Files of a scratch directory with their sizes, and a cut file (as after a crash during a write). */
     scratchFiles: (name: string) => engineCall({ op: "scratchFiles", name }),
     scratchCut: (name: string, file: string, bytes: number) => engineCall({ op: "scratchCut", name, file, bytes }),
+    /** Time limit and stall timeout (ms) of live audio recordings. */
+    radioLimits: (limits: { maxMs?: number, stallMs?: number }) => engineCall({ op: "radioLimits", limits }),
     /** Deletes the kept data of interrupted downloads (as the options page does). */
     clearKept: () => engineCall({ op: "clearKept" }),
     /** All items found until now, as the popup sees them (`hidden`: pattern of the hide rule). */

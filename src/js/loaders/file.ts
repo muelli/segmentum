@@ -35,9 +35,10 @@
  * @format
  */
 
-import { Log, LogType, safeFetch } from "../common";
+import { HttpError, Log, LogType, safeFetch } from "../common";
 import { Loader } from "./Loader";
 import type { KeptState } from "../history";
+import { isEndlessAudio } from "../endless";
 
 /** Extension of a URL path, lower case, or "". */
 function extOf(url: string): string {
@@ -60,6 +61,9 @@ export class FileLoader extends Loader {
   /** Validators from the HEAD request. A part file continues only when they did not change. */
   private etag = "";
   private lastModified = "";
+  /** Content-Type of the server, and whether it sends endless audio (a radio stream: the item becomes a live recording). */
+  contentType = "";
+  endless = false;
 
   constructor(source: string, referer: string | undefined, ext?: string) {
     super(source, referer, ext);
@@ -127,13 +131,33 @@ export class FileLoader extends Loader {
     return !!k.lastModified && k.lastModified === this.lastModified;
   }
 
+  /** HEAD request. A radio server may refuse HEAD: then a GET gives the headers, and the body is not read. */
+  private async head(url: string): Promise<Response> {
+    try {
+      return await safeFetch(url, this.referer, { method: "HEAD" });
+    } catch (e: any) {
+      if (!(e instanceof HttpError) || ![400, 405, 501].includes(e.status))
+        throw e;
+      const ctl = new AbortController();
+      try {
+        return await safeFetch(url, this.referer, { signal: ctl.signal });
+      } finally {
+        ctl.abort();
+      }
+    }
+  }
+
   async fetch(tabTitle?: string) {
     try {
-      const response = await safeFetch(this.videoTrack.segments[0].url, this.referer, { method: "HEAD" });
+      const response = await this.head(this.videoTrack.segments[0].url);
       // Wiki pages have names like "File:Clip.webm". Such a link is a web page, not media.
       const type = response.headers.get("Content-Type") ?? "";
       if (/^(text\/html|application\/xhtml)/i.test(type))
         throw new Error("not a media file: the server sends a web page (" + type + ")");
+      this.contentType = type;
+      this.endless = isEndlessAudio(n => response.headers.get(n), response.status);
+      if (this.endless)
+        return;   // Downloadable.start0 replaces this loader
       this.finalUrl = response.url || "";
       this.etag = response.headers.get("ETag") ?? "";
       this.lastModified = response.headers.get("Last-Modified") ?? "";
