@@ -49,7 +49,7 @@
   "homepage": "https://github.com/muelli/segmentum",
   "devDependencies": {
     "@types/m3u8-parser": "^7.2.6",
-    "@typescript-eslint/eslint-plugin": "^8.69.0",
+    "@typescript-eslint/eslint-plugin": "^8.75.0",
     "@typescript-eslint/parser": "^8.75.0",
     "eslint": "^10.17.0",
     "m3u8-parser": "^7.2.1",
