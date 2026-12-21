@@ -218,7 +218,9 @@ function saveByPage(url: string, filename: string): Promise<undefined> {
     const tapped = () => { timer ??= setTimeout(() => done(true), SAVE_PAGE_LIMIT_MS); };
     pendingSaves.set(token, { url, filename, clicked: false, tapped, done });
     Log(LogType.TRACE, "#SW", "no downloads API: save page for " + filename);
-    Promise.resolve(browser.tabs.create({ url: browser.runtime.getURL("/save.html" as any) + "?s=" + token }))
+    Promise.resolve(browser.tabs.create({ url: browser.runtime.getURL("/save.html" as any) + "?s=" + token, active: true }))
+      // Some Android builds open the tab in the background. Bring it to the front.
+      .then(tab => { if (tab?.id !== undefined) void Promise.resolve(browser.tabs.update(tab.id, { active: true })).catch(() => { }); })
       .catch(e => { pendingSaves.delete(token); reject(new Error("the browser refused the save page: " + (e?.message ?? e))); });
   });
 }

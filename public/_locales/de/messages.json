@@ -612,7 +612,7 @@
   "message": "Datei speichern"
  },
  "saveHint": {
-  "message": "Der Browser speichert die Datei in seinem Download-Ordner."
+  "message": "Auf die Schaltfläche tippen. Der Browser speichert die Datei in seinem Download-Ordner. Passiert nichts, die Schaltfläche gedrückt halten und das Speichern oder Herunterladen des Links wählen."
  },
  "saveDone": {
   "message": "Wenn der Browser den Download als abgeschlossen zeigt, diesen Tab schließen."

@@ -612,7 +612,7 @@
   "message": "Save file"
  },
  "saveHint": {
-  "message": "The browser saves the file in its download folder."
+  "message": "Tap the button. The browser saves the file in its download folder. If nothing happens, press and hold the button and choose to save or download the link."
  },
  "saveDone": {
   "message": "When the browser shows that the download is complete, close this tab."
