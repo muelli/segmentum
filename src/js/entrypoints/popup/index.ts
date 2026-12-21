@@ -135,6 +135,7 @@ function kindOf(e: { type: string | FileTypes }): { icon: string, label: string,
     case FileTypes.VIDEO_DASH_XML: case FileTypes.VIDEO_DASH_JSON: return { icon: "fa-satellite-dish", label: "DASH", category: "stream" };
     case FileTypes.VIDEO_FILE: return { icon: "fa-film", label: t("kindVideo"), category: "file" };
     case FileTypes.AUDIO_FILE: return { icon: "fa-headphones", label: t("kindAudio"), category: "file" };
+    case FileTypes.AUDIO_LIVE: return { icon: "fa-radio", label: t("kindLiveAudio"), category: "live" };
     case FileTypes.SUB_VTT: case FileTypes.SUB_SRT: case FileTypes.SUB_TTML: return { icon: "fa-closed-captioning", label: t("kindSubtitles"), category: "subtitle" };
     default: return { icon: "fa-file", label: "", category: "other" };
   }
@@ -148,6 +149,7 @@ function badgeOf(e: Pick<Entry, "type" | "url" | "fileName">): { text: string, t
   switch (e.type as any) {
     case FileTypes.VIDEO_M3U8_REMOTE: case FileTypes.VIDEO_M3U8_INLINE: return { text: "HLS", title: t("badgeHls"), kind: "hls" };
     case FileTypes.VIDEO_DASH_XML: case FileTypes.VIDEO_DASH_JSON: return { text: "DASH", title: t("badgeDash"), kind: "dash" };
+    case FileTypes.AUDIO_LIVE: return { text: "LIVE", title: t("badgeLiveAudio"), kind: "live" };
     case FileTypes.VIDEO_FILE: case FileTypes.AUDIO_FILE: case FileTypes.SUB_VTT: case FileTypes.SUB_SRT: case FileTypes.SUB_TTML: {
       let path = "";
       try { path = new URL(e.url).pathname; } catch { }
@@ -316,7 +318,8 @@ function draw(el: HTMLElement, e: Entry) {
   // A protected item keeps its Download button, also after the refusal: the click shows the reason (no silent block).
   show("start", e.startable && ([S.IDLE, S.FETCHING, S.COMPLETED, S.STOPPED].includes(e.state) || (e.protected && e.state === S.FAILED)));
   show("resume", e.state === S.PAUSED);
-  show("pause", (e.state === S.STARTED || e.state === S.INITIALIZING) && !saving);
+  // A live audio recording has no pause: a pause would leave a gap in the stream.
+  show("pause", (e.state === S.STARTED || e.state === S.INITIALIZING) && !saving && e.type !== FileTypes.AUDIO_LIVE);
   show("stop", e.live && [S.STARTED, S.PAUSED].includes(e.state) && !saving);
   show("cancel", ACTIVE.has(e.state));
   show("retry", e.state === S.FAILED && e.startable && !e.protected);

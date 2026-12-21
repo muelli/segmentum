@@ -43,6 +43,7 @@ import { Loader } from "./loaders/Loader";
 import { M3U8ELoader } from "./loaders/m3u8e";
 import { JSONDASH } from "./loaders/jsondash";
 import { MPDLoader } from "./loaders/mpd";
+import { RadioLoader, radioExt } from "./loaders/radio";
 import { Log, LogType, errorText } from "./common";
 import { outputInfo, outputNames } from "./output";
 import { DEFAULT_TEMPLATE, fileNameFrom } from "./filename";
@@ -139,6 +140,9 @@ export class Downloadable {
         ext = extOf(source, ["mp3", "m4a", "aac", "ogg", "oga", "opus", "flac", "wav", "weba"]) ?? "mp3";
         this.loader = new FileLoader(this.source, referer, ext);
         break;
+      case FileTypes.AUDIO_LIVE:
+        this.loader = new RadioLoader(this.source, referer, "mp3");
+        break;
       case FileTypes.SUB_VTT:
         ext = "vtt";
         this.loader = new FileLoader(this.source, referer, ext);
@@ -163,7 +167,11 @@ export class Downloadable {
     }
 
     this.state = DownloadStates.FETCHING;
+    this.wire();
+  }
 
+  /** Connects the loader events to the item. */
+  private wire() {
     this.loader.emitter.on("fetched", this.onFetched.bind(this));
     this.loader.emitter.on("started", this.onStarted.bind(this));
     this.loader.emitter.on("completed", this.onCompleted.bind(this));
@@ -180,6 +188,14 @@ export class Downloadable {
     this.tabTitle = tabTitle;
     try {
       await this.loader.fetch(tabTitle);
+      // The server sends endless audio: a radio stream is recorded, not downloaded as a file.
+      if (this.loader instanceof FileLoader && this.loader.endless) {
+        Log(LogType.SUCCESS, "#" + this.id, "LIVE AUDIO (no size, no range): " + this.source);
+        this.type = FileTypes.AUDIO_LIVE;
+        this.loader = new RadioLoader(this.source, this.referer, radioExt(this.loader.contentType));
+        this.wire();
+        await this.loader.fetch(tabTitle);
+      }
       // A better title came while the data was loading.
       if (this.tabTitle !== tabTitle)
         await this.nameFromTitle();

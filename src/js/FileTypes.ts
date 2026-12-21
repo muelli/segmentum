@@ -33,6 +33,8 @@ export enum FileTypes {
   VIDEO_DASH_XML = "VIDEO_DASH_XML",
   VIDEO_DASH_JSON = "VIDEO_DASH_JSON",
   AUDIO_FILE = "AUDIO_FILE",
+  /** Endless HTTP audio (web radio): recorded until the user stops it. */
+  AUDIO_LIVE = "AUDIO_LIVE",
   SUB_VTT = "SUB_VTT",
   SUB_SRT = "SUB_SRT",
   SUB_TTML = "SUB_TTML"

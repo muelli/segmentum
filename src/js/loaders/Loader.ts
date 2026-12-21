@@ -216,17 +216,17 @@ export class Loader {
   private dropAudio = false;
   /** Part of the mux progress that the current output file uses (a split save writes two). */
   private muxSpan: [number, number] = [0, 1];
-  private saving = false;
+  protected saving = false;
   /** The active save (remux and hand-over), so that a cancel can wait for it to stop. */
-  private saveRun?: Promise<void>;
+  protected saveRun?: Promise<void>;
   /** Cancelled or removed. Work stops at the next check and reports nothing more. */
-  private aborted = false;
+  protected aborted = false;
   /** (time, doneBytes) samples for the speed. */
   private samples: [number, number][] = [];
   /** The browser has the output. */
-  private finished = false;
+  protected finished = false;
   /** Scratch directory (OPFS) of the current download: segment files and output. */
-  private scratch?: string;
+  protected scratch?: string;
   private segmentIds = 0;
   private lastProgressEmit = 0;
   private byId = new Map<number, Segment>();
@@ -1180,7 +1180,7 @@ export class Loader {
   }
 
   /** Reports a step of the save (remux, hand-over to the browser). */
-  private setPhase(phase: string, muxPercent = NaN) {
+  protected setPhase(phase: string, muxPercent = NaN) {
     this.progress.phase = phase;
     this.progress.muxPercent = muxPercent;
     this.progress.speed = this.progress.avgSpeed = 0;

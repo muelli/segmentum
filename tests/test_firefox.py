@@ -21,7 +21,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--ext", default="", help="a test build (STREAMDL_TEST=1); default: build one into .output-test/firefox-mv2 (--mv3: firefox-mv3)")
 ap.add_argument("--mv3", action="store_true", help="the Firefox MV3 build (event page) instead of MV2; also needed with --ext when it points to a firefox-mv3 build")
 ap.add_argument("--segments", type=int, default=6)
-ap.add_argument("--fmt", default="ts", choices=["ts", "aes", "fmp4", "av", "dash", "dashsb", "dashwebm", "detect", "control", "suspend"],
+ap.add_argument("--fmt", default="ts", choices=["ts", "aes", "fmp4", "av", "dash", "dashsb", "dashwebm", "detect", "radio", "control", "suspend"],
                 help="ts/fmp4: one media playlist with muxed audio; aes: ts with every segment AES-128 encrypted (IV from the media "
                      "sequence number, starting at 3); av: master with a video-only .ts layer and an audio-only "
                      "ADTS layer (ID3-tagged, 20 s segments), remuxed from two inputs; dash: MPD with SegmentTemplate + "
@@ -29,6 +29,8 @@ ap.add_argument("--fmt", default="ts", choices=["ts", "aes", "fmp4", "av", "dash
                      "representation with SegmentBase@indexRange (byte-range requests); dashwebm: WebM (VP9 + Opus) with SegmentTemplate + SegmentTimeline, "
                      "the init segment goes before each piece; detect: page-side detection pages (media "
                      "elements, iframe, MediaSource, tracking pixels, EME) opened one after another in one tab, list asserted per page; "
+                     "radio: endless HTTP audio (Icecast style, ICY metadata): found from an <audio> element and from response headers, "
+                     "recorded until Stop, the metadata removed, the name from icy-name and the stream title, AAC without metadata, a finite mp3 stays a file; "
                      "control: the ts fixture served throttled (/slow/), pause/resume/cancel/remove mid-download with scratch "
                      "cleanup and no request left running, progress fields, then the popup and options pages (in an iframe of "
                      "the test page) driving a small download, SPA navigation and <a href> links; "
@@ -72,6 +74,30 @@ def make_det():
     ff("-i", os.path.join(det, "a.mp4"), "-c", "copy", "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod", os.path.join(fx, "hls", "index.m3u8"))
 
 
+RADIO_SRC = {}
+
+
+def make_radio():
+    """Looped sources of the endless streams: whole MP3 frames, ADTS AAC (4 s each)."""
+    r = os.path.join(fx, "radio"); os.makedirs(r)
+    sine = ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100", "-t", "4"]
+    ff(*sine, "-c:a", "libmp3lame", "-b:a", "64k", "-write_xing", "0", "-id3v2_version", "0", os.path.join(r, "src.mp3"))
+    raw, at = open(os.path.join(r, "src.mp3"), "rb").read(), 0
+    while at + 4 <= len(raw) and raw[at] == 0xFF and (raw[at + 1] & 0xE0) == 0xE0:   # 64 kbit/s, 44.1 kHz: 208 or 209 bytes
+        n = 144 * 64000 // 44100 + ((raw[at + 2] >> 1) & 1)
+        if at + n > len(raw):
+            break
+        at += n
+    RADIO_SRC["mp3"] = raw[:at]
+    ff(*sine, "-c:a", "aac", "-b:a", "64k", "-f", "adts", os.path.join(r, "src.aac"))
+    RADIO_SRC["aac"] = open(os.path.join(r, "src.aac"), "rb").read()
+
+
+def radio_expected(kind, size):
+    src = RADIO_SRC[kind]
+    return (src * (size // len(src) + 1))[:size]
+
+
 if args.fmt in ("dash", "dashsb", "dashwebm"):
     src = os.path.join(work, "src.mp4")
     codecs = ["-c:v", "libvpx-vp9", "-b:v", "200k", "-deadline", "realtime", "-cpu-used", "8", "-g", "25", "-keyint_min", "25", "-pix_fmt", "yuv420p",
@@ -110,6 +136,9 @@ if args.fmt in ("dash", "dashsb", "dashwebm"):
     open(os.path.join(fx, "base.ts"), "w").close()
 elif args.fmt == "detect":
     make_det()
+    open(base, "w").close()
+elif args.fmt == "radio":
+    make_radio()
     open(base, "w").close()
 elif args.fmt == "av":
     ff("-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25,noise=alls=40:allf=t",
@@ -182,8 +211,58 @@ class H(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def do_HEAD(self):
+        if self.path.startswith("/radio/"):
+            return self.radio("HEAD")
+        super().do_HEAD()
+
+    def radio(self, method):
+        """/radio/icy-mp3 (ICY metadata when asked, icy-name), /radio/plain-aac (no icy headers), /radio/finite.mp3 (a file with a length)."""
+        name = self.path[len("/radio/"):].split("?")[0]
+        if name == "finite.mp3":
+            body = RADIO_SRC["mp3"] * 3
+            self.send_response(200); self.send_header("Content-Type", "audio/mpeg"); self.send_header("Content-Length", str(len(body)))
+            self.send_header("Accept-Ranges", "bytes"); self.send_header("ETag", '"radio-finite"'); self.end_headers()
+            if method == "GET":
+                self.wfile.write(body)
+            return
+        kind, ctype, metaint = ("mp3", "audio/mpeg", 8192) if name == "icy-mp3" else ("aac", "audio/aac", 0)
+        icy = self.headers.get("Icy-MetaData") == "1" and metaint > 0
+        self.send_response(200); self.send_header("Content-Type", ctype); self.send_header("Cache-Control", "no-cache")
+        if name == "icy-mp3":
+            self.send_header("icy-name", "Test Radio")
+        if icy:
+            self.send_header("icy-metaint", str(metaint))
+        self.end_headers()
+        if method == "HEAD":
+            return
+        src, pos, sent, k = RADIO_SRC[kind], 0, 0, 0
+        with slow["lock"]:
+            slow["active"] += 1
+        try:
+            while True:
+                n = metaint if icy else 1000
+                out = (src * 2)[pos:pos + n]
+                pos = (pos + n) % len(src)
+                if icy:
+                    title = "Test Artist - Song One" if k == 0 else ""
+                    text = f"StreamTitle='{title}';".encode() if title else b""
+                    text += b"\0" * (-len(text) % 16)
+                    out += bytes([len(text) // 16]) + text
+                    k += 1
+                for i in range(0, len(out), 1000):
+                    self.wfile.write(out[i:i + 1000])
+                    time.sleep(min(1000, len(out) - i) / (len(src) / 4.0))
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            with slow["lock"]:
+                slow["active"] -= 1
+
     def do_GET(self):
         GOT.append(self.path)
+        if self.path.startswith("/radio/"):
+            return self.radio("GET")
         if self.path.startswith("/det.html") or self.path.startswith("/detframe.html"):
             k = re.search(r"[?&]k=(\w+)", self.path)
             b = ("<!doctype html><meta charset=utf-8>" + (DET_FRAME if self.path.startswith("/detframe") else DET_PAGES[k.group(1)])).encode()
@@ -288,6 +367,10 @@ DET_PAGES["thumbs"] = ('<title>det thumbs</title><video poster="/det/poster.jpg"
 DET_PAGES["listing"] = ('<title>det listing</title><a href="/det.html?k=plain"><img alt="Plain video" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></a>'
                         '<a href="/det.html?k=mse"><img alt="Script video" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></a><script>document.title += " [done]"</script>')
 DET_FRAME = '<title>frame</title><video src="/det/d.mp4" preload="none"></video>'
+DET_PAGES["radio1"] = ('<title>det radio1</title><audio src="/radio/icy-mp3" preload="none"></audio><audio src="/radio/finite.mp3" preload="none"></audio>'
+                       '<script>document.title += " [done]"</script>')
+DET_PAGES["radio2"] = ('<title>det radio2</title><script>(async () => { const c = new AbortController(); await fetch("/radio/plain-aac", {signal: c.signal}); c.abort();'
+                       ' document.title += " [done]"; })()</script>')
 DET_EXPECT = [("plain", {"det/a.mp4"}), ("source", {"det/b.mp4"}), ("dynamic", {"det/c.mp4"}), ("iframe", {"det/d.mp4"}),
               ("audio", {"det/e.mp3"}), ("mse", {"hls/index.m3u8"}), ("tracking", set()), ("drm", {"hls/index.m3u8"})]
 
@@ -533,6 +616,73 @@ try:
         print("RESULT:", "OK" if not fails else f"FAILED ({len(fails)}): " + "; ".join(fails))
         ok = not fails
         sys.exit(0 if ok else 1)
+    if args.fmt == "radio":
+        fails = []
+
+        def chk(cond, what, detail=""):
+            print(("  ok    " if cond else "  FAIL  ") + what + (f"  [{detail}]" if detail and not cond else ""), flush=True)
+            if not cond:
+                fails.append(what)
+        pre = f"http://127.0.0.1:{PORT}/"
+
+        def page(key, expect):
+            drv.get(f"http://127.0.0.1:{PORT}/det.html?k={key}")
+            t0 = time.time()
+            while time.time() - t0 < 15 and "[" not in drv.title:
+                time.sleep(0.2)
+            tid = api("tabIdOf", "det.html?k=" + key).get("ok")
+            items = lambda: {i["url"][len(pre):]: i for i in (api("list").get("ok") or []) if i["tabId"] == tid}
+            t0 = time.time()
+            while time.time() - t0 < 20 and not all(items().get(n, {}).get("state") == 1 for n in expect):
+                time.sleep(0.3)
+            time.sleep(1.0)
+            return items()
+
+        def saved(before):
+            time.sleep(1.5)
+            return sorted(f for f in os.listdir(dls) if not f.endswith(".part") and f not in before)
+
+        def record(it, label, kind, ext, name_has, stop_after=3.5):
+            before = set(os.listdir(dls))
+            api("start", it["id"])
+            r = api("waitFor", it["id"], "STARTED", 20000)
+            chk("err" not in r, f"{label}: STARTED", str(r)[:200])
+            time.sleep(stop_after)
+            api("stop", it["id"])
+            r = api("waitFor", it["id"], "STOPPED", 30000)
+            chk("err" not in r, f"{label}: STOPPED after Stop", str(r)[:200])
+            fs = saved(before)
+            chk(len(fs) == 1 and fs[0].endswith("." + ext) and all(h in fs[0] for h in name_has), f"{label}: one file, name ends .{ext} and has {name_has}", str(fs))
+            if len(fs) == 1:
+                data = open(os.path.join(dls, fs[0]), "rb").read()
+                chk(len(data) > 2000 and data == radio_expected(kind, len(data)), f"{label}: the file is the stream as sent (metadata removed)", f"{len(data)} bytes")
+                chk(b"StreamTitle" not in data, f"{label}: no ICY text in the file")
+            chk(wait_for(lambda: slow["active"] == 0, 8), f"{label}: the connection to the server is closed", str(slow["active"]))
+            chk(wait_for(lambda: api("scratch").get("ok") == [], 8), f"{label}: scratch removed", str(api("scratch")))
+
+        def wait_for(cond, timeout, step=0.3):
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                if cond():
+                    return True
+                time.sleep(step)
+            return cond()
+        got = page("radio1", {"radio/icy-mp3", "radio/finite.mp3"})
+        it, fin = got.get("radio/icy-mp3"), got.get("radio/finite.mp3")
+        chk(bool(it) and it["type"] == "AUDIO_LIVE" and it["live"], "radio icy-mp3: live audio", str(it and (it["type"], it["live"])))
+        chk(bool(fin) and fin["type"] == "AUDIO_FILE" and not fin["live"], "radio finite.mp3: stays a file", str(fin and fin["type"]))
+        if it:
+            chk("Test_Radio" in it["fileName"] and it["fileName"].endswith(".mp3"), "radio icy-mp3: name has the station and .mp3", it["fileName"])
+            record(it, "radio icy-mp3", "mp3", "mp3", ["Test_Radio", "Test_Artist_-_Song_One"])
+        got = page("radio2", {"radio/plain-aac"})
+        aac = got.get("radio/plain-aac")
+        chk(bool(aac) and aac["type"] == "AUDIO_LIVE" and aac["via"] == "xhr", "radio plain-aac: found from the response headers", str(aac and (aac["type"], aac["via"])))
+        if aac:
+            record(aac, "radio plain-aac", "aac", "aac", [])
+        errs = [l for l in (api("logs", 3000).get("ok") or []) if " - ERROR - " in l]
+        chk(not errs, "no ERROR lines in the trace log", "\n".join(errs[:5]))
+        print("RESULT:", "OK" if not fails else f"FAILED ({len(fails)}): " + "; ".join(fails))
+        sys.exit(0 if not fails else 1)
     if args.fmt == "control":
         fails = []
 

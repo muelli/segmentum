@@ -43,6 +43,7 @@ import { Log, LogType, safeFilename } from "../common";
 import { listScratch, pruneScratch, removeFiles, removeScratch, scratchFiles } from "../loaders/Scratch";
 import { setOutput } from "../output";
 import { FileLoader } from "../loaders/file";
+import { radioLimits } from "../loaders/radio";
 import { makePreview, PreviewError, toBase64 } from "../loaders/preview";
 import { EngineHost, hooks } from "./hooks";
 import type { ActiveRecord, HistoryEntry, KeptState } from "../history";
@@ -996,6 +997,12 @@ export class Engine {
       case "clearLogs": ((globalThis as any).__streamdlLogs ?? []).length = 0; return;
       case "scratch": return listScratch();
       case "clearKept": return this.clearKept();
+      // Tests: the time limit and the stall timeout of live audio recordings (milliseconds).
+      case "radioLimits":
+        if (!__STREAMDL_TEST__)
+          throw new Error("test builds only");
+        Object.assign(radioLimits, cmd.limits);
+        return { ...radioLimits };
       // Tests: the files of a scratch directory, and a cut file (a crash during a write).
       case "scratchFiles": return Object.fromEntries((await scratchFiles(String(cmd.name))) ?? []);
       case "scratchCut": return this.cutScratch(String(cmd.name), String(cmd.file), Number(cmd.bytes));

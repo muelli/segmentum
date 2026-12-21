@@ -3,6 +3,20 @@
 This fork restarts versioning at 0.1 (new add-on id; upstream StreamDL by Hari Saksena was at 1.3.1 when it was
 forked). Dates are release-preparation dates.
 
+## 0.1.2 (unreleased)
+
+### Added
+- Live audio: web radio and other endless HTTP audio streams (Icecast, Shoutcast). The server sends `audio/mpeg`,
+  `audio/aac` or `audio/ogg` with no end. Segmentum lists such a stream as "Live audio" with a LIVE tag and records it until
+  you press Stop. It also stops after 4 hours, or when no audio comes for 30 seconds. There is no Pause. A failed
+  connection is tried again 3 times. If the connection is lost after some audio came, the audio so far is saved.
+- Detection: an audio response with `icy-*` headers, or with no `Content-Length`, no range support and no `ETag` or
+  `Last-Modified`. A plain audio file (it has a length or a validator) stays a normal file download.
+- The audio goes to a temporary file in small pieces, so memory stays small for a long recording. ICY metadata blocks are
+  removed (`icy-metaint`). The file name has the station name (`icy-name`) or the page title, and the first stream title.
+- The file is saved as the server sent it, without re-encoding: `.mp3`, `.aac`, `.ogg` or `.opus`.
+- No new permission.
+
 ## 0.1.1 (2026-12-17)
 
 First release of the fork. The tag 0.1.0 was made on the same day, but it never reached AMO, and its release was withdrawn.
