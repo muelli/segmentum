@@ -15,7 +15,7 @@ policy (`PRIVACY.md`), and gives it to `web-ext sign --amo-metadata`. See [docs/
 | `version.release_notes`, `privacy_policy` | not in the file: added from `CHANGELOG.md` and `PRIVACY.md` by `scripts/amo-metadata.mjs` |
 
 Check the file: `node scripts/amo-metadata.mjs --check` (CI and `pnpm release-check` run it). Show the final JSON of a
-version: `node scripts/amo-metadata.mjs v0.1.1`.
+version: `node scripts/amo-metadata.mjs v0.1.2`.
 
 ## What AMO does with it
 

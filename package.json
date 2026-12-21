@@ -2,7 +2,7 @@
   "name": "segmentum",
   "description": "Download videos and streams (HLS, DASH, files) from web pages. Fork of StreamDL by Hari Saksena.",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "packageManager": "pnpm@10.34.9",
   "engines": {

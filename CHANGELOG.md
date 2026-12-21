@@ -3,7 +3,7 @@
 This fork restarts versioning at 0.1 (new add-on id; upstream StreamDL by Hari Saksena was at 1.3.1 when it was
 forked). Dates are release-preparation dates.
 
-## 0.1.2 (unreleased)
+## 0.1.2 (2026-12-21)
 
 ### Added
 - Live audio: web radio and other endless HTTP audio streams (Icecast, Shoutcast). The server sends `audio/mpeg`,
@@ -16,6 +16,13 @@ forked). Dates are release-preparation dates.
   removed (`icy-metaint`). The file name has the station name (`icy-name`) or the page title, and the first stream title.
 - The file is saved as the server sent it, without re-encoding: `.mp3`, `.aac`, `.ogg` or `.opus`.
 - No new permission.
+
+### Fixed
+- Firefox for Android: the save page now opens in front, and it tells you to press and hold the button when a tap does not save the file.
+
+### Release notes (for AMO "Release notes")
+
+New: live audio. Web radio and other endless audio streams (Icecast, Shoutcast) are listed as "Live audio" and recorded until you press Stop, then saved as .mp3, .aac, .ogg or .opus without re-encoding. Firefox for Android: the save page opens in front and has a hint for press and hold.
 
 ## 0.1.1 (2026-12-17)
 
